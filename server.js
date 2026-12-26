@@ -1,12 +1,16 @@
 
 const express = require("express");
-const fs = require("fs");
-const path = require("path");
+const { Pool } = require("pg");
 
 const app = express();
 const PORT = process.env.PORT || 3000;
 
 app.use(express.json());
+
+const pool = new Pool({
+  connectionString: process.env.DATABASE_URL,
+  ssl: { rejectUnauthorized: false }
+});
 
 const names = [
   "Даша Т.",
@@ -16,20 +20,6 @@ const names = [
   "Тимофей",
   "Ника"
 ];
-
-const FILE = path.join(__dirname, "data.json");
-
-function loadData() {
-  try {
-    return JSON.parse(fs.readFileSync(FILE, "utf8"));
-  } catch {
-    return { registered: [], assignments: {}, drawn: [] };
-  }
-}
-
-function saveData(data) {
-  fs.writeFileSync(FILE, JSON.stringify(data, null, 2));
-}
 
 function createAssignments() {
   let shuffled;
@@ -50,6 +40,62 @@ function createAssignments() {
   });
 
   return result;
+}
+
+async function getData() {
+  const result = await pool.query(
+    "SELECT data FROM santa_state WHERE id = 1"
+  );
+  return result.rows[0].data;
+}
+
+async function updateData(callback) {
+  const client = await pool.connect();
+
+  try {
+    await client.query("BEGIN");
+
+    const result = await client.query(
+      "SELECT data FROM santa_state WHERE id = 1 FOR UPDATE"
+    );
+
+    const data = result.rows[0].data;
+    const response = await callback(data);
+
+    await client.query(
+      "UPDATE santa_state SET data = $1 WHERE id = 1",
+      [JSON.stringify(data)]
+    );
+
+    await client.query("COMMIT");
+    return response;
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
+// Создание таблицы базы данных
+async function startServer() {
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS santa_state (
+      id INTEGER PRIMARY KEY,
+      data JSONB NOT NULL
+    )
+  `);
+
+  await pool.query(`
+    INSERT INTO santa_state (id, data)
+    VALUES (1, '{"registered":[],"assignments":{},"drawn":[]}')
+    ON CONFLICT (id) DO NOTHING
+  `);
+
+  app.listen(PORT, () => {
+    console.log("🎅 Тайный Санта запущен!");
+    console.log("Порт: " + PORT);
+  });
 }
 
 app.get("/", (req, res) => {
@@ -87,7 +133,6 @@ body {
 }
 
 h1 { color: #f4d58a; }
-
 p { color: #d9e8dd; }
 
 select, button {
@@ -156,6 +201,7 @@ let myName = "";
 async function updateStatus() {
   const r = await fetch("/api/status");
   const d = await r.json();
+
   document.getElementById("status").textContent =
     "Участников: " + d.count + "/" + d.total;
 }
@@ -187,6 +233,7 @@ async function register() {
   document.getElementById("name").disabled = true;
   document.getElementById("register").disabled = true;
   document.getElementById("draw").disabled = false;
+
   document.getElementById("message").textContent =
     "Регистрация успешна! Можешь вытянуть имя.";
 
@@ -213,6 +260,7 @@ async function draw() {
     "🎁 Ты даришь подарок: " + d.result;
 
   document.getElementById("draw").disabled = true;
+
   document.getElementById("message").textContent =
     "Тссс! Это секрет 🤫";
 }
@@ -238,7 +286,9 @@ async function restore() {
       if (d.result) {
         document.getElementById("result").textContent =
           "🎁 Ты даришь подарок: " + d.result;
+
         document.getElementById("draw").disabled = true;
+
         document.getElementById("message").textContent =
           "Тссс! Это секрет 🤫";
       } else {
@@ -259,71 +309,115 @@ restore();
   `);
 });
 
-app.get("/api/status", (req, res) => {
-  const data = loadData();
-  res.json({
-    count: data.registered.length,
-    total: names.length
-  });
-});
+// Статистика
+app.get("/api/status", async (req, res) => {
+  try {
+    const data = await getData();
 
-app.post("/api/register", (req, res) => {
-  const name = req.body.name;
-  const data = loadData();
-
-  if (!names.includes(name))
-    return res.status(400).json({error: "Нет такого имени"});
-
-  if (data.registered.includes(name))
-    return res.status(400).json({error: "Это имя уже зарегистрировано"});
-
-  if (data.registered.length >= names.length)
-    return res.status(400).json({error: "Все участники зарегистрированы"});
-
-  if (Object.keys(data.assignments).length === 0)
-    data.assignments = createAssignments();
-
-  data.registered.push(name);
-  saveData(data);
-
-  res.json({success: true});
-});
-
-app.post("/api/draw", (req, res) => {
-  const name = req.body.name;
-  const data = loadData();
-
-  if (!data.registered.includes(name))
-    return res.status(400).json({error: "Сначала зарегистрируйся"});
-
-  const result = data.assignments[name];
-
-  if (!result)
-    return res.status(400).json({error: "Результат не найден"});
-
-  if (!data.drawn.includes(name)) {
-    data.drawn.push(name);
-    saveData(data);
+    res.json({
+      count: data.registered.length,
+      total: names.length
+    });
+  } catch (error) {
+    console.error(error);
+    res.status(500).json({error: "Ошибка базы данных"});
   }
-
-  res.json({result});
 });
 
-app.post("/api/my-result", (req, res) => {
-  const name = req.body.name;
-  const data = loadData();
+// Регистрация
+app.post("/api/register", async (req, res) => {
+  try {
+    const name = req.body.name;
 
-  if (!data.registered.includes(name))
-    return res.status(400).json({error: "Не зарегистрирован"});
+    if (!names.includes(name)) {
+      return res.status(400).json({error: "Нет такого имени"});
+    }
 
-  res.json({
-    result: data.drawn.includes(name)
-      ? data.assignments[name]
-      : null
-  });
+    const response = await updateData(data => {
+      if (data.registered.includes(name)) {
+        return {error: "Это имя уже зарегистрировано"};
+      }
+
+      if (data.registered.length >= names.length) {
+        return {error: "Все участники зарегистрированы"};
+      }
+
+      if (Object.keys(data.assignments).length === 0) {
+        data.assignments = createAssignments();
+      }
+
+      data.registered.push(name);
+      return {success: true};
+    });
+
+    if (response.error) {
+      return res.status(400).json(response);
+    }
+
+    res.json(response);
+  } catch (error) {
+    console.error(error);
+    res.status(500).json({error: "Ошибка регистрации"});
+  }
 });
 
-app.listen(PORT, () => {
-  console.log("🎅 Тайный Санта запущен!");
-  console.log("Открой http://localhost:" + PORT);
+// Получение подарка
+app.post("/api/draw", async (req, res) => {
+  try {
+    const name = req.body.name;
+
+    const response = await updateData(data => {
+      if (!data.registered.includes(name)) {
+        return {error: "Сначала зарегистрируйся"};
+      }
+
+      const result = data.assignments[name];
+
+      if (!result) {
+        return {error: "Результат не найден"};
+      }
+
+      if (!data.drawn.includes(name)) {
+        data.drawn.push(name);
+      }
+
+      return {result};
+    });
+
+    if (response.error) {
+      return res.status(400).json(response);
+    }
+
+    res.json(response);
+  } catch (error) {
+    console.error(error);
+    res.status(500).json({error: "Ошибка жеребьёвки"});
+  }
 });
+
+// Восстановление результата
+app.post("/api/my-result", async (req, res) => {
+  try {
+    const name = req.body.name;
+    const data = await getData();
+
+    if (!data.registered.includes(name)) {
+      return res.status(400).json({error: "Не зарегистрирован"});
+    }
+
+    res.json({
+      result: data.drawn.includes(name)
+        ? data.assignments[name]
+        : null
+    });
+  } catch (error) {
+    console.error(error);
+    res.status(500).json({error: "Ошибка базы данных"});
+  }
+});
+
+startServer().catch(error => {
+  console.error("Ошибка запуска сервера:", error);
+  process.exit(1);
+});
+
